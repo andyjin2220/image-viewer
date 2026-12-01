@@ -23,10 +23,22 @@ struct ThumbnailGrid: View {
                         if library.browseMode == .folder, !library.subfolders.isEmpty {
                             Section {
                                 ForEach(library.subfolders, id: \.self) { folder in
-                                    FolderTile(folder: folder, size: thumbSize, isPicked: library.isPicked(folder))
+                                    FolderTile(
+                                        folder: folder,
+                                        size: thumbSize,
+                                        isPicked: library.isPicked(folder),
+                                        isFocused: library.focusedFolder == folder,
+                                        hasFlag: library.hasFlag(inside: folder)
+                                    )
+                                        .id(folder)
                                         .onTapGesture(count: 2) { library.enter(folder) }
                                         .simultaneousGesture(TapGesture().onEnded {
-                                            if NSEvent.modifierFlags.contains(.command) { library.togglePick(folder: folder) }
+                                            library.peekFolder = nil
+                                            if NSEvent.modifierFlags.contains(.command) {
+                                                library.togglePick(folder: folder)
+                                            } else {
+                                                library.focus(folder: folder)
+                                            }
                                         })
                                         .contextMenu {
                                             Button("열기") { library.enter(folder) }
@@ -54,8 +66,21 @@ struct ThumbnailGrid: View {
                     .padding(padding)
                 }
                 .id(gridIdentity)
-                .onAppear { scrollToCurrent(proxy, animated: false) }
-                .onChange(of: library.currentIndex) { scrollToCurrent(proxy, animated: true) }
+                .onAppear { scrollToSelection(proxy, anchor: .center, animated: false, later: true) }
+                // While a picture is open the grid stays underneath, hidden, and keeps following,
+                // so Esc lands on the same spot.
+                .onChange(of: library.currentIndex) {
+                    scrollToSelection(proxy, anchor: nil, animated: library.viewMode == .grid)
+                }
+                .onChange(of: library.focusedFolder) {
+                    if library.focusedFolder != nil { scrollToSelection(proxy, anchor: nil, animated: true) }
+                }
+                .onChange(of: library.scrollRequest) {
+                    scrollToSelection(proxy, anchor: .center, animated: false, later: true)
+                }
+                .onChange(of: library.viewMode) {
+                    if library.viewMode == .grid { scrollToSelection(proxy, anchor: nil, animated: false, later: true) }
+                }
             }
             .onChange(of: columnCount(for: geo.size.width), initial: true) { _, columns in
                 library.gridColumns = columns
@@ -75,8 +100,9 @@ struct ThumbnailGrid: View {
             ThumbnailCell(
                 item: item,
                 size: thumbSize,
-                isSelected: index == library.currentIndex,
-                isPicked: library.isPicked(item.url)
+                isSelected: library.focusedFolder == nil && index == library.currentIndex,
+                isPicked: library.isPicked(item.url),
+                isFlagged: library.isFlagged(item.url)
             )
                 .id(item.id)
                 .onTapGesture(count: 2) { library.open(index) }
@@ -105,13 +131,18 @@ struct ThumbnailGrid: View {
         max(1, Int((width - padding * 2 + spacing) / (thumbSize + spacing)))
     }
 
-    private func scrollToCurrent(_ proxy: ScrollViewProxy, animated: Bool) {
-        guard let id = library.current?.id else { return }
-        if animated {
-            withAnimation(.easeInOut(duration: 0.15)) { proxy.scrollTo(id) }
-        } else {
-            proxy.scrollTo(id)
+    /// Scrolls the selected folder tile or file into view. `later` waits for the grid to lay out first
+    /// (after a folder was read or the grid was resized), so the jump lands on the right row.
+    private func scrollToSelection(_ proxy: ScrollViewProxy, anchor: UnitPoint?, animated: Bool, later: Bool = false) {
+        let scroll = {
+            guard let id = library.focusedFolder ?? library.current?.id else { return }
+            if animated {
+                withAnimation(.easeInOut(duration: 0.15)) { proxy.scrollTo(id, anchor: anchor) }
+            } else {
+                proxy.scrollTo(id, anchor: anchor)
+            }
         }
+        if later { DispatchQueue.main.async(execute: scroll) } else { scroll() }
     }
 }
 
@@ -142,9 +173,12 @@ struct FolderTile: View {
     let folder: URL
     let size: CGFloat
     let isPicked: Bool
+    var isFocused = false
+    var hasFlag = false
 
     @State private var preview: FolderPreview?
     @State private var image: CGImage?
+    @State private var hoverTask: Task<Void, Never>?
 
     var body: some View {
         VStack(spacing: 4) {
@@ -186,6 +220,13 @@ struct FolderTile: View {
             }
             .frame(width: size, height: size)
             .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay(alignment: .topTrailing) {
+                if hasFlag { FlagBadge().padding(6) }
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(isFocused ? Color.accentColor : .clear, lineWidth: 3)
+            )
             .overlay(PickMark(isPicked: isPicked))
 
             Text(folder.lastPathComponent)
@@ -193,9 +234,36 @@ struct FolderTile: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .frame(width: size)
+                .foregroundStyle(isFocused ? Color.primary : Color.primary.opacity(0.85))
         }
         .contentShape(Rectangle())
-        .help(folder.path)
+        // Resting the mouse on a folder shows what is inside.
+        .onHover { inside in
+            hoverTask?.cancel()
+            if inside {
+                hoverTask = Task {
+                    try? await Task.sleep(for: .milliseconds(450))
+                    guard !Task.isCancelled else { return }
+                    library.peekFolder = folder
+                }
+            } else if library.peekFolder == folder {
+                library.peekFolder = nil
+            }
+        }
+        .onDisappear {
+            hoverTask?.cancel()
+            if library.peekFolder == folder { library.peekFolder = nil }
+        }
+        .popover(
+            isPresented: Binding(
+                get: { library.peekFolder == folder },
+                set: { shown in if !shown, library.peekFolder == folder { library.peekFolder = nil } }
+            ),
+            arrowEdge: .trailing
+        ) {
+            FolderPeekView(folder: folder, hasFlag: hasFlag)
+                .environmentObject(library)
+        }
         .task(id: folder) {
             let result = await library.preview(for: folder)
             guard !Task.isCancelled else { return }
@@ -214,6 +282,7 @@ struct ThumbnailCell: View {
     let size: CGFloat
     let isSelected: Bool
     let isPicked: Bool
+    var isFlagged = false
 
     @State private var image: CGImage?
     @State private var failed = false
@@ -264,6 +333,9 @@ struct ThumbnailCell: View {
                 }
             }
             .frame(width: size, height: size)
+            .overlay(alignment: .bottomLeading) {
+                if isFlagged { FlagBadge().padding(6) }
+            }
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
                     .stroke(isSelected ? Color.accentColor : .clear, lineWidth: 3)
@@ -307,6 +379,142 @@ private struct PickMark: View {
                     .padding(6)
             }
             .allowsHitTesting(false)
+        }
+    }
+}
+
+/// Marks where you left off: the file itself, and the folders that lead to it.
+struct FlagBadge: View {
+    var body: some View {
+        Image(systemName: "flag.fill")
+            .font(.caption.weight(.bold))
+            .foregroundStyle(.white)
+            .padding(4)
+            .background(Color.orange, in: Circle())
+            .shadow(radius: 1)
+            .help("최근에 본 위치")
+            .allowsHitTesting(false)
+    }
+}
+
+/// The hover preview of a folder: some pictures inside it and its subfolders.
+struct FolderPeekView: View {
+    @EnvironmentObject private var library: MediaLibrary
+    let folder: URL
+    let hasFlag: Bool
+
+    @State private var peek: FolderPeek?
+
+    private let cell: CGFloat = 76
+    private let columnCount = 4
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "folder.fill")
+                    .foregroundStyle(Color.accentColor)
+                Text(folder.lastPathComponent)
+                    .font(.headline)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if hasFlag {
+                    Image(systemName: "flag.fill").foregroundStyle(.orange)
+                }
+            }
+
+            if let peek {
+                Text(summary(peek))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                if peek.files.isEmpty {
+                    Text("볼 수 있는 파일이 없어요")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(width: grid, height: 60)
+                } else {
+                    LazyVGrid(
+                        columns: Array(repeating: GridItem(.fixed(cell), spacing: 6), count: columnCount),
+                        alignment: .leading,
+                        spacing: 6
+                    ) {
+                        ForEach(peek.files, id: \.self) { url in
+                            PeekThumbnail(url: url, size: cell)
+                        }
+                    }
+                    if peek.includesSubfolders {
+                        Text("하위 폴더의 사진도 함께 보여요")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if !peek.subfolders.isEmpty {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(peek.subfolders.prefix(6), id: \.self) { name in
+                            Label(name, systemImage: "folder")
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        if peek.subfolders.count > 6 {
+                            Text("외 \(peek.subfolders.count - 6)개")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .font(.caption)
+                }
+            } else {
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(width: grid, height: 80)
+            }
+
+            Text("두 번 클릭해서 들어가기")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+        }
+        .padding(12)
+        .frame(width: grid + 24, alignment: .leading)
+        .task(id: folder) {
+            peek = await library.peek(for: folder)
+        }
+    }
+
+    private var grid: CGFloat { cell * CGFloat(columnCount) + 6 * CGFloat(columnCount - 1) }
+
+    private func summary(_ peek: FolderPeek) -> String {
+        var parts: [String] = []
+        parts.append("사진 \(peek.fileCount)개")
+        if !peek.subfolders.isEmpty { parts.append("폴더 \(peek.subfolders.count)개") }
+        return parts.joined(separator: " · ")
+    }
+}
+
+private struct PeekThumbnail: View {
+    let url: URL
+    let size: CGFloat
+    @State private var image: CGImage?
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 5)
+                .fill(Color.secondary.opacity(0.1))
+            if let image {
+                Image(decorative: image, scale: 1)
+                    .resizable()
+                    .interpolation(.medium)
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: size, height: size)
+                    .clipped()
+            } else {
+                ProgressView().controlSize(.mini)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: 5))
+        .task(id: url) {
+            image = await ThumbnailCache.shared.thumbnail(for: url)
         }
     }
 }

@@ -122,6 +122,7 @@ final class MediaLibrary: ObservableObject {
     @Published private(set) var rootNodes: [FolderNode] = []
 
     @Published var browseMode: BrowseMode = .folder {
+        willSet { if newValue != browseMode { leavingPlace() } }
         didSet { if browseMode != oldValue { browseModeChanged() } }
     }
 
@@ -187,8 +188,10 @@ final class MediaLibrary: ObservableObject {
             if viewMode == .grid {
                 immersive = false
                 stopSlideshow()
+            } else {
+                focusedFolder = nil
+                peekFolder = nil
             }
-            saveLocation()
         }
     }
 
@@ -200,9 +203,15 @@ final class MediaLibrary: ObservableObject {
         didSet {
             if currentIndex != oldValue { zoom = nil }
             ensureDisplayed(currentIndex)
-            saveLocation()
         }
     }
+
+    /// A folder tile chosen in the grid (by click or arrow keys). While set, it is the selection instead of `current`.
+    @Published private(set) var focusedFolder: URL?
+    /// Bumped when the grid should scroll the selection into the middle (after opening a folder or a flag).
+    @Published private(set) var scrollRequest = 0
+    /// Folder tile whose contents preview is showing (mouse resting on it).
+    @Published var peekFolder: URL?
 
     /// nil means "fit to window"; otherwise 1.0 is actual pixel size.
     @Published var zoom: CGFloat?
@@ -218,6 +227,7 @@ final class MediaLibrary: ObservableObject {
     private var arrangeGeneration = 0
     private var openSingleWhenReady = false
     private var previewCache: [URL: FolderPreview] = [:]
+    private var peekCache: [URL: FolderPeek] = [:]
 
     private static let savedFoldersKey = "savedFolders"
     private static let sortKey = "sortSettings.v2"
@@ -226,15 +236,16 @@ final class MediaLibrary: ObservableObject {
         sort = Self.loadSort()
         let interval = UserDefaults.standard.double(forKey: Self.slideshowIntervalKey)
         slideshowInterval = interval > 0 ? interval : 3
-        // Assigned directly here so no property observer reloads before the folders are set.
-        if let saved = Self.loadLocation() {
-            browseMode = saved.mode
-            currentFolder = saved.folder
-            selectedFolders = saved.selected
-            pendingRestore = saved.file
-        }
+        // The app opens at the top of the opened folders. Where you were last time is shown with flags instead.
+        flags = Self.loadFlags()
+        flaggedFiles = Set(flags.map { $0.file.standardizedFileURL.path })
+        saveFlags()
         setRoots(Self.restoreSavedFolders())
-        didInitialRefresh = true
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.leavingPlace() }
+        }
     }
 
     var current: MediaItem? {
@@ -309,6 +320,7 @@ final class MediaLibrary: ObservableObject {
         pickedFolders = pickedFolders.filter(isUnderRoot)
         pickedFiles = pickedFiles.filter { isUnderRoot($0.key) }
         previewCache = [:]
+        peekCache = [:]
         if browseMode == .picked, !hasPicks {
             browseMode = .folder   // its didSet reloads
             return
@@ -371,6 +383,7 @@ final class MediaLibrary: ObservableObject {
     /// A click on a sidebar folder. ⌘-click adds or removes it from the selection;
     /// selecting more than one folder gathers all of their files.
     func sidebarClick(_ url: URL, toggle: Bool) {
+        leavingPlace()
         if toggle {
             if selectedFolders.contains(url) { selectedFolders.remove(url) } else { selectedFolders.insert(url) }
         } else {
@@ -389,6 +402,7 @@ final class MediaLibrary: ObservableObject {
 
     /// Clears the sidebar selection: the opened folders (folder mode) or everything (all mode).
     func showEverything() {
+        leavingPlace()
         selectedFolders = []
         currentFolder = nil
         if browseMode == .picked { browseMode = .folder } else { refresh() }
@@ -396,13 +410,18 @@ final class MediaLibrary: ObservableObject {
 
     /// Opens a folder tile.
     func enter(_ folder: URL) {
+        leavingPlace()
+        peekFolder = nil
         currentFolder = folder
         selectedFolders = [folder]
         if browseMode != .folder { browseMode = .folder } else { refresh() }
     }
 
+    /// Goes to the parent folder, with the folder you came from selected.
     func goUp() {
         guard browseMode == .folder, let folder = currentFolder else { return }
+        leavingPlace()
+        pendingSpot = .folder(folder)
         if rootFolders.contains(folder) {
             currentFolder = nil
             selectedFolders = []
@@ -426,8 +445,11 @@ final class MediaLibrary: ObservableObject {
     }
 
     func refresh() {
-        // A change the user makes replaces the place saved from last time.
-        if didInitialRefresh { pendingRestore = nil }
+        leavingPlace()
+        movedHere = false
+        arrivingKey = placeKey
+        if pendingSpot == nil { pendingSpot = placeMemory[placeKey] }
+        peekFolder = nil
         loadTask?.cancel()
         arrangeGeneration += 1
         viewMode = .grid
@@ -478,6 +500,7 @@ final class MediaLibrary: ObservableObject {
         rawItems = files
         items = filter.isActive ? files.filter(filter.matches) : files
         currentIndex = 0
+        focusedFolder = nil
         updateSections()
 
         let targets = folders
@@ -511,6 +534,14 @@ final class MediaLibrary: ObservableObject {
         let preview = await Task.detached(priority: .utility) { FileLister.preview(of: folder) }.value
         previewCache[folder] = preview
         return preview
+    }
+
+    /// What the hover preview of a folder tile shows, read once per folder.
+    func peek(for folder: URL) async -> FolderPeek {
+        if let cached = peekCache[folder] { return cached }
+        let peek = await Task.detached(priority: .userInitiated) { FileLister.peek(of: folder) }.value
+        peekCache[folder] = peek
+        return peek
     }
 
     // MARK: ⌘-click picks
@@ -572,11 +603,12 @@ final class MediaLibrary: ObservableObject {
             } else {
                 currentIndex = 0
             }
+            if !keepingCurrent { focusedFolder = nil }
+            if let folder = focusedFolder, !subfolders.contains(folder) { focusedFolder = nil }
             updateSections()
+            arrived()
             openSingleIfRequested()
-            applyPendingRestore()
             if items.isEmpty { viewMode = .grid }
-            saveLocation()
         }
     }
 
@@ -694,7 +726,16 @@ final class MediaLibrary: ObservableObject {
 
     func select(_ index: Int) {
         guard items.indices.contains(index) else { return }
+        focusedFolder = nil
         currentIndex = index
+        movedHere = true
+    }
+
+    /// Selects a folder tile (click or arrow keys). Double-click, Return or ⌘↓ goes into it.
+    func focus(folder: URL) {
+        guard subfolders.contains(folder) else { return }
+        focusedFolder = folder
+        movedHere = true
     }
 
     func open(_ index: Int) {
@@ -704,25 +745,233 @@ final class MediaLibrary: ObservableObject {
 
     func next() {
         guard !items.isEmpty else { return }
-        currentIndex = (currentIndex + 1) % items.count
+        select((currentIndex + 1) % items.count)
     }
 
     func previous() {
         guard !items.isEmpty else { return }
-        currentIndex = (currentIndex - 1 + items.count) % items.count
+        select((currentIndex - 1 + items.count) % items.count)
     }
 
     func moveBy(_ offset: Int) {
         guard !items.isEmpty else { return }
-        currentIndex = min(max(currentIndex + offset, 0), items.count - 1)
+        select(min(max(currentIndex + offset, 0), items.count - 1))
     }
 
-    func first() { select(0) }
-    func last() { select(items.count - 1) }
+    func first() {
+        if viewMode == .grid, let folder = gridFolders.first { focus(folder: folder) } else { select(0) }
+    }
+
+    func last() {
+        if items.isEmpty, let folder = gridFolders.last { focus(folder: folder) } else { select(items.count - 1) }
+    }
 
     func toggleViewMode() {
+        if viewMode == .grid, let folder = focusedFolder { return enter(folder) }
         guard current != nil else { return }
         viewMode = viewMode == .grid ? .single : .grid
+    }
+
+    /// Folder tiles in the grid, which arrow keys move through before the files.
+    private var gridFolders: [URL] { browseMode == .folder ? subfolders : [] }
+
+    /// Arrow keys in the grid. Folder tiles come first, then files; ↑/↓ move by rows,
+    /// crossing between the folder rows and the file rows in the same column.
+    private func gridStep(dx: Int, dy: Int) {
+        let folders = gridFolders
+        let fileCount = items.count
+        let columns = max(1, gridColumns)
+        let folderIndex = focusedFolder.flatMap { folders.firstIndex(of: $0) }
+
+        if dx != 0 {
+            // Left and right go through everything in order: folders, then files.
+            let total = folders.count + fileCount
+            guard total > 0 else { return }
+            let position = folderIndex ?? (folders.count + currentIndex)
+            let target = (position + dx + total) % total
+            if target < folders.count { focus(folder: folders[target]) } else { select(target - folders.count) }
+            return
+        }
+
+        if let index = folderIndex {
+            let lastRow = (folders.count - 1) / columns
+            if dy > 0 {
+                if index + columns < folders.count {
+                    focus(folder: folders[index + columns])
+                } else if index / columns < lastRow {
+                    focus(folder: folders[folders.count - 1])
+                } else if fileCount > 0 {
+                    select(min(index % columns, fileCount - 1))
+                }
+            } else if index >= columns {
+                focus(folder: folders[index - columns])
+            }
+        } else if dy < 0, currentIndex < columns, !folders.isEmpty {
+            let lastRowStart = ((folders.count - 1) / columns) * columns
+            focus(folder: folders[min(lastRowStart + currentIndex, folders.count - 1)])
+        } else if fileCount > 0 {
+            moveBy(dy * columns)
+        } else if let folder = folders.first {
+            focus(folder: folder)
+        }
+    }
+
+    // MARK: Remembering where you were in each place
+
+    /// What is selected in the grid: a folder tile or a file.
+    enum Spot: Equatable {
+        case folder(URL)
+        case file(URL)
+    }
+
+    /// The selection last seen in each place (mode + folder), so ⌘↑, Esc and going back land where you were.
+    private var placeMemory: [String: Spot] = [:]
+    /// The selection to restore once the place being opened has been read.
+    private var pendingSpot: Spot?
+    /// The place on screen, once it has been read.
+    private var loadedPlaceKey: String?
+    /// The place being read.
+    private var arrivingKey: String?
+    /// Whether you moved the selection yourself since arriving. Only then does leaving plant a flag.
+    private var movedHere = false
+
+    private var placeKey: String {
+        switch browseMode {
+        case .folder: "folder|" + (currentFolder?.standardizedFileURL.path ?? "")
+        case .all: "all|" + selectedFolders.map(\.path).sorted().joined(separator: "|")
+        case .picked: "picked"
+        }
+    }
+
+    private var currentSpot: Spot? {
+        if let folder = focusedFolder { return .folder(folder) }
+        return current.map { .file($0.url) }
+    }
+
+    /// Called before the place changes: remembers the selection there and plants a flag on the file you were on.
+    private func leavingPlace() {
+        guard let key = loadedPlaceKey else { return }
+        loadedPlaceKey = nil
+        if let spot = currentSpot { placeMemory[key] = spot }
+        if movedHere, let item = current { plantFlag(at: item) }
+        movedHere = false
+    }
+
+    /// Called when the place being opened has been read: restores its selection and scrolls to it.
+    private func arrived() {
+        guard let key = arrivingKey else { return }
+        arrivingKey = nil
+        loadedPlaceKey = key
+
+        let spot = pendingSpot
+        pendingSpot = nil
+        switch spot {
+        case .folder(let url):
+            if subfolders.contains(url) { focusedFolder = url }
+        case .file(let url):
+            let path = url.standardizedFileURL.path
+            if let index = items.firstIndex(where: { $0.url.standardizedFileURL.path == path }) {
+                focusedFolder = nil
+                currentIndex = index
+            }
+        case nil:
+            break
+        }
+        // A new folder starts on its first tile, at the top, rather than on the first file below the folders.
+        if spot == nil || currentSpot != spot, focusedFolder == nil, currentIndex == 0, let folder = gridFolders.first {
+            focusedFolder = folder
+        }
+        scrollRequest += 1
+    }
+
+    // MARK: Flags (where you left off)
+
+    /// The file you were on when you last left each folder. Shown as flags on the folder tiles,
+    /// the sidebar and the thumbnail, and listed in the flag menu, so you can go back when you like.
+    @Published private(set) var flags: [PlaceFlag] = [] {
+        didSet {
+            flaggedFiles = Set(flags.map { $0.file.standardizedFileURL.path })
+            saveFlags()
+        }
+    }
+    private var flaggedFiles: Set<String> = []
+    static let maxFlags = 20
+    private static let flagsKey = "placeFlags"
+    private static let oldLocationKey = "lastLocation"
+
+    func isFlagged(_ file: URL) -> Bool {
+        flaggedFiles.contains(file.standardizedFileURL.path)
+    }
+
+    /// Whether a flag is in this folder or anywhere below it.
+    func hasFlag(inside folder: URL) -> Bool {
+        let path = folder.standardizedFileURL.path
+        return flags.contains { FileLister.isSameOrInside($0.folder.standardizedFileURL.path, path) }
+    }
+
+    private func plantFlag(at item: MediaItem) {
+        let flag = PlaceFlag(file: item.url, root: item.root, date: Date())
+        var list = flags.filter { $0.id != flag.id }
+        list.insert(flag, at: 0)
+        flags = Array(list.prefix(Self.maxFlags))
+    }
+
+    /// Opens the folder of a flag with its file selected.
+    func goTo(_ flag: PlaceFlag) {
+        guard FileManager.default.fileExists(atPath: flag.file.path) else {
+            removeFlag(flag)
+            return
+        }
+        let folder = flag.folder
+        if !isUnderRoot(folder) {
+            // The folder was taken off the list since; open it again.
+            var isDir: ObjCBool = false
+            let rootExists = FileManager.default.fileExists(atPath: flag.root.path, isDirectory: &isDir) && isDir.boolValue
+            setRoots(rootFolders + [rootExists ? flag.root : folder])
+        }
+        leavingPlace()
+        currentFolder = folder
+        selectedFolders = [folder]
+        pendingSpot = .file(flag.file)
+        if browseMode != .folder { browseMode = .folder } else { refresh() }
+    }
+
+    func removeFlag(_ flag: PlaceFlag) {
+        flags.removeAll { $0.id == flag.id }
+    }
+
+    func clearFlags() {
+        flags = []
+    }
+
+    private func saveFlags() {
+        let values: [[String: Any]] = flags.map {
+            ["file": $0.file.path, "root": $0.root.path, "date": $0.date.timeIntervalSince1970]
+        }
+        UserDefaults.standard.set(values, forKey: Self.flagsKey)
+    }
+
+    private static func loadFlags() -> [PlaceFlag] {
+        let defaults = UserDefaults.standard
+        var flags: [PlaceFlag] = []
+        for values in defaults.array(forKey: flagsKey) as? [[String: Any]] ?? [] {
+            guard let file = values["file"] as? String, let root = values["root"] as? String else { continue }
+            flags.append(PlaceFlag(
+                file: URL(fileURLWithPath: file),
+                root: FileLister.normalized(URL(fileURLWithPath: root)),
+                date: Date(timeIntervalSince1970: values["date"] as? Double ?? 0)
+            ))
+        }
+        // The earlier version reopened the last place at launch; keep that place as a flag instead.
+        if let old = defaults.dictionary(forKey: oldLocationKey) {
+            if flags.isEmpty, let file = old["file"] as? String {
+                let url = URL(fileURLWithPath: file)
+                let root = (old["folder"] as? String).map { URL(fileURLWithPath: $0) } ?? url.deletingLastPathComponent()
+                flags.append(PlaceFlag(file: url, root: FileLister.normalized(root), date: Date()))
+            }
+            defaults.removeObject(forKey: oldLocationKey)
+        }
+        return flags
     }
 
     // MARK: Slideshow
@@ -773,50 +1022,7 @@ final class MediaLibrary: ObservableObject {
 
     private func advanceSlideshow() {
         guard !items.isEmpty else { return stopSlideshow() }
-        currentIndex = (currentIndex + 1) % items.count
-    }
-
-    // MARK: Remembering where you were
-
-    private static let locationKey = "lastLocation"
-    private var didInitialRefresh = false
-    /// The file to reopen once its folder has been read.
-    private var pendingRestore: (url: URL, single: Bool)?
-
-    /// Saves the mode, folder and file being looked at, so the next launch opens there.
-    private func saveLocation() {
-        guard didInitialRefresh, pendingRestore == nil else { return }
-        var values: [String: Any] = [
-            "mode": browseMode == .all ? "all" : "folder",
-            "selected": selectedFolders.map(\.path),
-            "single": viewMode == .single,
-        ]
-        if browseMode == .picked {
-            values["mode"] = "folder"
-        }
-        if let folder = currentFolder { values["folder"] = folder.path }
-        if let file = current?.url { values["file"] = file.path }
-        UserDefaults.standard.set(values, forKey: Self.locationKey)
-    }
-
-    private static func loadLocation() -> (
-        mode: BrowseMode, folder: URL?, selected: Set<URL>, file: (url: URL, single: Bool)?
-    )? {
-        guard let values = UserDefaults.standard.dictionary(forKey: locationKey) else { return nil }
-        let mode: BrowseMode = values["mode"] as? String == "all" ? .all : .folder
-        let folder = (values["folder"] as? String).map { FileLister.normalized(URL(fileURLWithPath: $0)) }
-        let selected = Set(((values["selected"] as? [String]) ?? []).map { FileLister.normalized(URL(fileURLWithPath: $0)) })
-        let file = (values["file"] as? String).map { (url: URL(fileURLWithPath: $0), single: values["single"] as? Bool ?? false) }
-        return (mode, folder, selected, file)
-    }
-
-    private func applyPendingRestore() {
-        guard let restore = pendingRestore else { return }
-        let path = restore.url.standardizedFileURL.path
-        pendingRestore = nil
-        guard let index = items.firstIndex(where: { $0.url.standardizedFileURL.path == path }) else { return }
-        currentIndex = index
-        if restore.single { viewMode = .single }
+        select((currentIndex + 1) % items.count)
     }
 
     // MARK: Zoom
@@ -877,10 +1083,25 @@ final class MediaLibrary: ObservableObject {
     /// Arrow keys always move between files, even while the sidebar has focus.
     func handleKey(_ event: NSEvent) -> Bool {
         let mods = event.modifierFlags.intersection([.command, .option, .control])
+        if peekFolder != nil { peekFolder = nil }
 
-        // ⌘↑ goes to the parent folder.
-        if mods == .command, event.keyCode == 126, viewMode == .grid, canGoUp {
-            goUp()
+        // ⌘↑ goes up: from a picture back to the thumbnails, from the thumbnails to the parent folder
+        // (with the folder you came from selected). ⌘↓ goes into the selected folder or opens the selected file.
+        if mods == .command, event.keyCode == 126 || event.keyCode == 125 {
+            if NSApp.keyWindow?.firstResponder is NSText { return false }
+            if event.keyCode == 126 {
+                if viewMode == .single {
+                    if isFullScreen { window?.toggleFullScreen(nil) }
+                    viewMode = .grid
+                } else if canGoUp {
+                    goUp()
+                } else {
+                    return false
+                }
+            } else {
+                guard viewMode == .grid else { return false }
+                if let folder = focusedFolder { enter(folder) } else if current != nil { viewMode = .single } else { return false }
+            }
             return true
         }
         guard mods.isEmpty else { return false }
@@ -890,13 +1111,15 @@ final class MediaLibrary: ObservableObject {
 
         let inGrid = viewMode == .grid
         switch event.keyCode {
-        case 124: next()                                        // right arrow
-        case 123: previous()                                    // left arrow
-        case 125: inGrid ? moveBy(gridColumns) : next()         // down arrow
-        case 126: inGrid ? moveBy(-gridColumns) : previous()    // up arrow
+        case 124: inGrid ? gridStep(dx: 1, dy: 0) : next()      // right arrow
+        case 123: inGrid ? gridStep(dx: -1, dy: 0) : previous() // left arrow
+        case 125: inGrid ? gridStep(dx: 0, dy: 1) : next()      // down arrow
+        case 126: inGrid ? gridStep(dx: 0, dy: -1) : previous() // up arrow
         case 49:                                                // space
             if viewMode == .single, current?.kind == .video {
                 NotificationCenter.default.post(name: .toggleVideoPlayback, object: nil)
+            } else if inGrid {
+                gridStep(dx: 1, dy: 0)
             } else {
                 next()
             }
