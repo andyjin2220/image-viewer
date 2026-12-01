@@ -53,6 +53,27 @@ struct FolderPreview: Sendable {
     let folderCount: Int
 }
 
+/// What the hover preview of a folder shows: some pictures inside and its subfolders.
+struct FolderPeek: Sendable {
+    /// Up to `FileLister.peekLimit` files: the folder's own first, then ones found in subfolders.
+    let files: [URL]
+    /// Whether some of `files` come from subfolders (the folder itself has fewer).
+    let includesSubfolders: Bool
+    let fileCount: Int
+    let subfolders: [String]
+}
+
+/// The file someone was on when they last left a folder.
+struct PlaceFlag: Identifiable, Equatable, Sendable {
+    let file: URL
+    /// The opened folder it was under, to open it again if it was taken off the list.
+    let root: URL
+    let date: Date
+
+    var folder: URL { FileLister.normalized(file.deletingLastPathComponent()) }
+    var id: String { folder.standardizedFileURL.path }
+}
+
 /// File system reads. Everything here is safe to call off the main thread.
 enum FileLister {
     /// Formats macOS can decode on its own (ImageIO), including PSD.
@@ -149,6 +170,31 @@ enum FileLister {
             queue += subfolders.map(\.url)
         }
         return FolderPreview(imageURL: imageURL, fileCount: files.count, folderCount: folders.count)
+    }
+
+    static let peekLimit = 12
+
+    /// Reads what a folder's hover preview shows. Looks at no more than 20 subfolders.
+    static func peek(of folder: URL) -> FolderPeek {
+        let (folders, files) = list(folder, root: folder)
+        let byName: (MediaItem, MediaItem) -> Bool = { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        var picked = files.sorted(by: byName).prefix(peekLimit).map(\.url)
+        let ownCount = picked.count
+        var queue = folders.map(\.url)
+        var visited = 0
+        while picked.count < peekLimit, !queue.isEmpty, visited < 20 {
+            let next = queue.removeFirst()
+            visited += 1
+            let (subfolders, subfiles) = list(next, root: next)
+            picked += subfiles.sorted(by: byName).prefix(peekLimit - picked.count).map(\.url)
+            queue += subfolders.map(\.url)
+        }
+        return FolderPeek(
+            files: picked,
+            includesSubfolders: picked.count > ownCount,
+            fileCount: files.count,
+            subfolders: folders.map(\.url.lastPathComponent)
+        )
     }
 
     /// Walks the folders and all their subfolders, handing back files in batches as they are found,

@@ -72,30 +72,23 @@ struct ContentView: View {
                 Divider()
             }
 
-            if library.viewMode == .single, let item = library.current {
-                if item.kind == .video {
-                    VideoCanvas(item: item)
-                } else {
-                    ImageCanvas(item: item)
-                }
-            } else if library.rootFolders.isEmpty {
-                EmptyStateView()
-            } else if library.items.isEmpty, library.subfolders.isEmpty {
-                VStack(spacing: 8) {
-                    if library.isLoading {
-                        ProgressView()
-                        Text("폴더를 읽는 중…").foregroundStyle(.secondary)
-                    } else {
-                        Image(systemName: "photo.on.rectangle.angled")
-                            .font(.system(size: 40))
-                            .foregroundStyle(.secondary)
-                        Text(library.isFiltering ? "필터에 맞는 파일이 없어요" : "이 폴더에는 볼 수 있는 파일이 없어요")
-                            .foregroundStyle(.secondary)
+            ZStack {
+                browser
+                    // Kept alive under the picture, so Esc and ⌘↑ come back to the same scroll position.
+                    .opacity(library.viewMode == .single ? 0 : 1)
+                    .allowsHitTesting(library.viewMode == .grid)
+                    .accessibilityHidden(library.viewMode == .single)
+
+                if library.viewMode == .single, let item = library.current {
+                    Group {
+                        if item.kind == .video {
+                            VideoCanvas(item: item)
+                        } else {
+                            ImageCanvas(item: item)
+                        }
                     }
+                    .background(library.immersive ? Color.black : Color(nsColor: .windowBackgroundColor))
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ThumbnailGrid(thumbSize: CGFloat(thumbSize))
             }
 
             if !library.rootFolders.isEmpty, !library.immersive {
@@ -112,6 +105,30 @@ struct ContentView: View {
             if library.immersive, case .active = phase {
                 NotificationCenter.default.post(name: .immersiveMouseMoved, object: nil)
             }
+        }
+    }
+
+    /// The thumbnails, or a message when there is nothing to show.
+    @ViewBuilder
+    private var browser: some View {
+        if library.rootFolders.isEmpty {
+            EmptyStateView()
+        } else if library.items.isEmpty, library.subfolders.isEmpty {
+            VStack(spacing: 8) {
+                if library.isLoading {
+                    ProgressView()
+                    Text("폴더를 읽는 중…").foregroundStyle(.secondary)
+                } else {
+                    Image(systemName: "photo.on.rectangle.angled")
+                        .font(.system(size: 40))
+                        .foregroundStyle(.secondary)
+                    Text(library.isFiltering ? "필터에 맞는 파일이 없어요" : "이 폴더에는 볼 수 있는 파일이 없어요")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ThumbnailGrid(thumbSize: CGFloat(thumbSize))
         }
     }
 
@@ -135,6 +152,8 @@ struct ContentView: View {
         }
 
         ToolbarItemGroup(placement: .primaryAction) {
+            FlagMenu()
+
             Menu {
                 ForEach(FileFilter.choices, id: \.ext) { choice in
                     Toggle(choice.ext.uppercased(), isOn: Binding(
@@ -473,7 +492,15 @@ private struct StatusBar: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            if let item = library.current {
+            if library.viewMode == .grid, let folder = library.focusedFolder {
+                Image(systemName: "folder")
+                    .foregroundStyle(.secondary)
+                Text(folder.lastPathComponent)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text("Return 또는 ⌘↓로 들어가기")
+                    .foregroundStyle(.secondary)
+            } else if let item = library.current {
                 Text("\(library.currentIndex + 1) / \(library.items.count)")
                     .monospacedDigit()
                 Text(item.displayPath)
@@ -506,5 +533,48 @@ private struct StatusBar: View {
 
     private func percent(_ value: CGFloat) -> String {
         "\(Int((value * 100).rounded()))%"
+    }
+}
+
+/// Flags mark the file you were on when you last left each folder. The app no longer jumps back there
+/// when it opens; pick a flag here (or follow the flags on the folder tiles) to go back.
+private struct FlagMenu: View {
+    @EnvironmentObject private var library: MediaLibrary
+
+    private static let timeFormatter: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = Locale(identifier: "ko_KR")
+        formatter.unitsStyle = .short
+        return formatter
+    }()
+
+    var body: some View {
+        Menu {
+            if library.flags.isEmpty {
+                Text("아직 깃발이 없어요")
+                Text("폴더에서 사진을 보다가 다른 곳으로 가면 그 자리에 깃발이 꽂혀요")
+            } else {
+                Section("최근에 본 위치") {
+                    ForEach(library.flags) { flag in
+                        Button {
+                            library.goTo(flag)
+                        } label: {
+                            Text(title(for: flag))
+                        }
+                    }
+                }
+                Divider()
+                Button("깃발 모두 지우기") { library.clearFlags() }
+            }
+        } label: {
+            Label("최근 위치", systemImage: library.flags.isEmpty ? "flag" : "flag.fill")
+        }
+        .help("최근에 본 위치 (깃발): 골라서 그 자리로 가요")
+    }
+
+    private func title(for flag: PlaceFlag) -> String {
+        let folder = FileLister.displayPath(of: flag.folder, under: flag.root)
+        let time = Self.timeFormatter.localizedString(for: flag.date, relativeTo: Date())
+        return "\(folder)  ›  \(flag.file.lastPathComponent)   (\(time))"
     }
 }

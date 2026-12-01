@@ -79,9 +79,18 @@ private struct FolderTreeRow: View {
     private var label: some View {
         let isSelected = library.selectedFolders.contains(node.url)
         return Label {
-            Text(node.name)
-                .lineLimit(1)
-                .truncationMode(.middle)
+            HStack(spacing: 4) {
+                Text(node.name)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if library.hasFlag(inside: node.url) {
+                    Spacer(minLength: 0)
+                    Image(systemName: "flag.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .help("이 폴더 안에 최근에 본 위치가 있어요")
+                }
+            }
         } icon: {
             Image(systemName: node.isRoot ? "folder.fill" : "folder")
         }
